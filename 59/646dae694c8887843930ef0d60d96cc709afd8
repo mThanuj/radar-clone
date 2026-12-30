@@ -1,0 +1,16 @@
+docs/NOTIFICATIONS.md
+  h_2d5efb96d9194b 1-81
+docs/SETUP.md
+  h_2d5efb96d9194b 1-85
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.22",
+  "base_commit_sha": "59646dae694c8887843930ef0d60d96cc709afd8",
+  "prompts": {},
+  "humans": {
+    "h_2d5efb96d9194b": {
+      "author": "mthanuj <mullagurithanuj0@gmail.com>"
+    }
+  }
+}
