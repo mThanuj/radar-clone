@@ -1,217 +1,211 @@
 # Radar
 
-An issue tracker with an enterprise bug-tracker domain model
-(components, classification, state/substate, milestones, typed relationships,
-helpers, CC lists) in a Linear-style interface, plus a global activity timeline.
+An independently developed issue tracker with an enterprise-style domain model
+(components, classification, state and substate, milestones, typed relationships,
+watchers and CC lists), a Linear-style interface and a global activity timeline.
+It is a personal project and is not affiliated with any company.
 
 Next.js 16 · React 19 · TypeScript · Tailwind v4 + shadcn (Base UI) ·
-Prisma 7 · Neon Postgres · better-auth
+Prisma 7 · Neon Postgres · better-auth · Upstash · Vitest
 
----
+> There is no live demo: the Vercel deployment is currently unavailable.
 
-## Getting started
+## Feature status
+
+"Implemented" means the code path exists and is exercised by a unit or
+integration test, or is straightforward UI over tested logic. The UI itself has
+no automated browser tests.
+
+| Area | Status | Notes and main files |
+|---|---|---|
+| Dashboard | Partial | `/` redirects to the radar list (`src/app/(app)/page.tsx`). There is no overview page, but the pieces exist: a milestone burnup chart (`src/components/milestone/burnup-chart.tsx`), a drag-and-drop board (`src/components/board/board-view.tsx`) and six default queues per user (`src/server/saved-queries/queries.ts`). |
+| Issue lifecycle | Implemented | State x substate matrix, legal transitions and defaults in `src/lib/radar/state-machine.ts`; no separate resolution field. |
+| Audit trail | Implemented | `applyUpdate` in `src/server/radars/mutations.ts` writes one `ActivityEvent` with per-field `FieldChange` rows; a Prisma extension in `src/lib/db.ts` rejects un-audited radar updates and all hard deletes. |
+| Activity timeline | Implemented | Global stream with actor filter: `src/app/(app)/timeline/page.tsx`, `src/server/activity/queries.ts`. |
+| Search and filtering | Implemented | 18 filterable fields declared once in `src/lib/search/fields.ts`; filters live in the URL (`src/lib/search/url.ts`); text search is trigram `ILIKE` (`src/lib/search/to-prisma.ts`); sorting, grouping, columns and bulk edit on `/radars`. |
+| Saved queries | Implemented | Private or shared visibility, pinning, owner-only edit and delete: `src/server/saved-queries/`. |
+| Notifications | Implemented | 20-reason catalog (`src/lib/notifications/catalog.ts`), transactional fan-out (`src/server/notifications/fanout.ts`), email outbox with retries (`src/server/email/outbox.ts`), per-user preferences, daily cron backstop (`src/app/api/cron/daily/route.ts`). See [docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md). |
+| Realtime | Implemented | SSE relay over Upstash pub/sub (`src/app/api/notifications/stream/route.ts`, `src/server/realtime/`) with a 20 s polling fallback (`src/components/notifications/notification-provider.tsx`). |
+| Chat | Implemented | Per-radar private chat with live membership checks: `src/lib/chat/membership.ts`, `src/server/chat/`. |
+| Authorization | Partial | Only `User.isAdmin` exists. It gates chat access and widens comment and chat-message deletion. There are no roles or per-project permissions; see [Security model](#security-and-permission-model). |
+| Optimistic concurrency | Implemented | `version` check in `applyUpdate`; a conflict raises `StaleRadarError`. Bulk edits are last-write-wins. |
+| Transactions | Implemented | Mutations, activity, notifications and outbox rows commit together (`src/server/tx.ts`, `db.$transaction` in `src/server/*`). |
+| Typed relations | Implemented | Six types stored once in canonical direction (`src/lib/radar/relations.ts`); `wouldCreateCycle` guards `PARENT_OF`, `BLOCKS` and `DUPLICATE_OF` (`src/server/relations/actions.ts`). |
+| Authentication | Implemented | Email and password via better-auth with rate limits and an MX check at sign-up (`src/lib/auth.ts`). Email verification is sent but not required to sign in. |
+| Error handling | Partial | Server actions return typed results (`src/server/action-result.ts`); there are an app-level `error.tsx` and a radar `not-found.tsx`. There is no `global-error.tsx`. |
+| Command palette | Implemented | Cmd+K or `/`: jump to a radar, run a saved query, file a radar (`src/components/layout/command-palette.tsx`). |
+| Keyboard shortcuts | Implemented | `c` new radar, `/` palette, `g` then `i`/`r`/`b`/`t`/`m`/`c` to jump to inbox, radars, board, timeline, milestones, components (`src/components/layout/keyboard-shortcuts.tsx`). |
+| Mobile navigation | Implemented | Drawer below `md` (`src/components/layout/mobile-nav.tsx`). |
+| Attachments | Not yet | Text and Markdown only. |
+| Browser (e2e) tests | Not yet | `@playwright/test` is a dev dependency, but there are no browser tests in the repository. |
+
+## Architecture
+
+```mermaid
+flowchart LR
+  Browser["Browser<br/>React 19 client components"]
+
+  subgraph Next["Next.js 16 on Vercel"]
+    RSC["Server components<br/>queries and rendering"]
+    Actions["Server actions<br/>validated with zod"]
+    Mutations["Audited mutations<br/>applyUpdate"]
+    SSE["SSE route<br/>/api/notifications/stream"]
+    Unread["Polling route<br/>/api/notifications/unread"]
+    Outbox["Email outbox dispatcher"]
+    Cron["Cron route<br/>/api/cron/daily"]
+  end
+
+  DB[("Neon Postgres<br/>via Prisma")]
+  PubSub["Upstash Redis<br/>pub/sub"]
+  SMTP["SMTP provider"]
+
+  Browser -->|page requests| RSC
+  Browser -->|mutations| Actions
+  RSC -->|reads| DB
+  Actions --> Mutations
+  Mutations -->|one transaction: radar, activity, notifications, outbox rows| DB
+  Mutations -->|after commit: publish| PubSub
+  Mutations -->|after commit: schedule| Outbox
+  PubSub -->|subscribe per user| SSE
+  SSE -->|event stream| Browser
+  Browser -.->|fallback: poll every 20 s| Unread
+  Unread --> DB
+  Outbox -->|claim pending rows| DB
+  Outbox -->|send| SMTP
+  Cron -->|due-soon notifications| DB
+  Cron -->|sweep backlog| Outbox
+```
+
+## Engineering highlights
+
+- **Audited write path.** Every radar edit (inline field, form, board drag, bulk
+  edit, close as duplicate) goes through `applyUpdate` in
+  `src/server/radars/mutations.ts`: drop no-ops, validate the transition, apply
+  derived effects, check the version, then write the row and one activity event
+  with a field-level diff. A Prisma client extension in `src/lib/db.ts` throws on
+  any radar update that did not declare an actor and on every hard delete. An
+  integration test applies 21 patches, folds every recorded `FieldChange` back
+  over the creation snapshot and asserts it reproduces the current row
+  (`tests/integration/audit.test.ts`).
+- **Optimistic concurrency.** Edits carry the `version` they were rendered with;
+  the conditional update affects zero rows if someone else wrote first and
+  `StaleRadarError` is raised. An integration test races two writers and
+  expects exactly one to win.
+- **Transactional outbox.** Email rows are written in the same transaction as the
+  notifications they belong to, so mail is never sent for a rolled-back change
+  and is never lost for a committed one. Sending runs in `after()`, retries
+  with backoff, and recovers claims abandoned by a crashed sender
+  (`src/server/email/outbox.ts`).
+- **SSE with a fallback.** Events are published after commit to Upstash, relayed
+  over a session-scoped SSE route, and replaced by polling when the stream keeps
+  failing. The transport is isolated in `src/server/realtime/bus.ts`.
+- **One field registry.** `src/lib/search/fields.ts` declares each filterable
+  field once (label, operators, options, Prisma `where`, sort, column), and that
+  entry drives the filter bar, URL parsing and validation, the query and the
+  result table. The URL codec is property-tested with `fast-check`.
+
+More detail and the reasoning behind each choice: [docs/DECISIONS.md](docs/DECISIONS.md).
+
+## Security and permission model
+
+What is enforced:
+
+- Every page and server action requires a session (`requireUser()` in
+  `src/server/guards.ts`); `src/middleware.ts` only bounces requests without a
+  session cookie.
+- Chat is the one access-controlled surface: readable by the originator, the
+  assignee, helpers and admins, checked live on every read and write.
+- Comments can be edited only by their author and deleted by their author or an
+  admin. Chat messages are deleted by their author or an admin. Saved queries
+  can be changed only by their owner.
+- Radars are never hard-deleted and every change is attributed to an actor.
+- Cron endpoints reject all requests unless `CRON_SECRET` is set and presented.
+- Markdown is sanitized before rendering. Sign-in and sign-up are rate limited.
+
+What is not enforced: any signed-in user can view, edit, reassign and close any
+radar, and can manage components and milestones. `requireAdmin()` exists in
+`src/server/guards.ts` but is not used by any route, and nothing in the app
+grants admin rights (`User.isAdmin` is set in the database). The app is suited
+to a small trusted team, not to multi-tenant use.
+
+## Tech stack
+
+| Layer | Choice |
+|---|---|
+| App | Next.js 16 (App Router, server components and actions), React 19, TypeScript |
+| UI | Tailwind v4, shadcn on Base UI, cmdk, dnd-kit, sonner |
+| Data | Prisma 7 with the Neon driver adapter, Neon Postgres (`pg_trgm`) |
+| Auth | better-auth (email and password) |
+| Realtime | Upstash Redis pub/sub over REST, Server-Sent Events |
+| Email | nodemailer over SMTP, transactional outbox |
+| Validation | zod |
+| Tests | Vitest, fast-check |
+
+## Local setup
+
+Prerequisites: Node 24 (as used in CI) and a Neon database, plus SMTP and Upstash
+credentials; see [docs/SETUP.md](docs/SETUP.md) for where to get each value.
 
 ```bash
-npm install
-cp .env.example .env     # then fill in your Neon URLs and a BETTER_AUTH_SECRET
+cp .env.example .env     # fill in the values; do this before installing
+npm ci                   # postinstall runs `prisma generate`, which reads DIRECT_URL
 npm run db:migrate       # apply migrations
 npm run db:seed          # taxonomy only: 1 component, 1 milestone
-npm run dev              # http://localhost:3000
+npm run dev              # http://127.0.0.1:3000
 ```
 
-Sign up at `/sign-up`. The six standard queues (My Open Radars, Assigned to Me,
-Originated by Me, Watching, Unassigned, Recently Closed) are created for your
-account the first time the sidebar loads.
+Then sign up at `/sign-up`. These commands are the scripts in `package.json`;
+the dev server was not started while preparing this README, so the steps are
+taken from the scripts and the CI workflow rather than from a fresh local run.
+Set `EMAIL_TRANSPORT="json"` to render emails to the console instead of sending
+them.
 
-## Getting the credentials
+Other scripts: `npm run typecheck`, `npm run lint`, `npm run build`,
+`npm run build:check` (webpack build, as CI uses), `npm run db:status`,
+`npm run db:reset`, `npm run db:sql "..."`.
 
-All of these are required — the app validates them at startup and refuses to
-boot with a message naming whatever is missing, rather than failing later when
-the first email tries to send.
+## Tests
 
-### Neon (database)
+- `npm run test` runs the unit suite (no database): 9 files, 89 tests covering
+  the state machine, relations and cycle detection, the search URL codec,
+  notification classification, mentions, Markdown rendering, email templates,
+  chat membership and the middleware.
+- `npm run test:integration` runs the integration suites (audit trail and
+  concurrency, notifications and outbox, chat) against a real Postgres database.
+  Point `DATABASE_URL` and `DIRECT_URL` at a scratch Neon branch, never at data
+  you care about; the tests write to it. They are not run in CI unless the
+  repository variable `RUN_INTEGRATION_TESTS` is `true` and test database
+  secrets are configured, so CI currently skips them.
 
-1. [console.neon.tech](https://console.neon.tech) → **New Project**.
-2. **Connection Details** → copy the **pooled** string (host contains
-   `-pooler`) into `DATABASE_URL`.
-3. Toggle off "Pooled connection" and copy the **direct** string into
-   `DIRECT_URL`. Migrations need this one; pgbouncer can't run DDL.
+## CI
 
-### Gmail (email)
+`.github/workflows/ci.yml` runs on pushes to `main` and on pull requests:
+`npm ci`, typecheck, lint, unit tests and `next build --webpack`, using
+placeholder environment values (nothing connects to a real service). A second
+job runs migrations and the integration suite on `main` only when
+`RUN_INTEGRATION_TESTS` is enabled.
 
-Gmail rejects your normal password over SMTP, so you need an app password —
-which requires 2-Step Verification to be on.
+## Deployment
 
-1. [myaccount.google.com/security](https://myaccount.google.com/security) →
-   turn on **2-Step Verification** if it isn't already.
-2. Same page → **App passwords** (or go straight to
-   [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords)).
-3. App name: `Radar` → **Create**. Copy the 16-character password — it's shown
-   once.
-4. Fill in:
-   ```
-   SMTP_HOST="smtp.gmail.com"
-   SMTP_PORT="587"
-   SMTP_USER="you@gmail.com"
-   SMTP_PASS="the 16 characters, spaces removed"
-   SMTP_FROM="Radar <you@gmail.com>"
-   ```
+Designed for Vercel with Neon: `vercel.json` runs
+`prisma generate && prisma migrate deploy && next build` and registers one daily
+cron. Required variables are listed in [docs/SETUP.md](docs/SETUP.md). The
+deployment is currently unavailable, so no live link is provided.
 
-Gmail sends about 500 messages a day and rewrites the From header to your own
-address, which is fine for a personal tracker. Check it works from
-**Settings → Notifications → Send a test email**; that goes straight through
-SMTP rather than the queue, so a bad password surfaces immediately.
+## Current limitations
 
-Don't want real mail while developing? Set `EMAIL_TRANSPORT="json"` and every
-message is rendered to the server console instead.
+- No dashboard page and no attachments.
+- Authorization is coarse (see above); there is no per-project access control.
+- No `global-error.tsx`; no browser-level tests; integration tests do not run in
+  CI by default.
+- Bulk edits are last-write-wins.
+- Text search uses trigram `ILIKE` without ranking.
 
-### Upstash (realtime)
+## Roadmap
 
-1. [console.upstash.com](https://console.upstash.com) → **Create Database** →
-   Redis. Pick the region closest to your Vercel region; the free tier is
-   ample (10k commands/day).
-2. On the database page, scroll to **REST API** and click **.env**.
-3. Copy `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` across.
-
-Use the read-write token. It stays server-side — the browser talks to our own
-SSE endpoint, never to Upstash.
-
-### Cron secret
-
-Any random string; it's what Vercel Cron authenticates with.
-
-```bash
-openssl rand -hex 24
-```
-
-Required in production. The cron endpoints reject every request until it's set,
-so an unconfigured deployment has closed endpoints rather than open ones.
-
-## Notifications
-
-Nineteen events across four categories — assignment, discussion, workflow,
-planning — each deliverable in-app, by email, or both, per user. The catalog in
-`src/lib/notifications/catalog.ts` is the single definition: the settings page
-renders from it and the server filters on it, so a toggle can't mean two
-different things.
-
-Suppression is checked in a fixed order, and that order is a test rather than a
-convention: actor → per-radar mute → global email switch → category toggle,
-with `@mentions` overriding the last two.
-
-`@all` in a comment reaches every active account rather than the radar's
-followers — a separate reason from `@mention` precisely so it does *not*
-inherit that override: a broadcast still answers to each reader's mute, their
-category toggle and their global mail switch. The handle `all` is reserved so
-no account can shadow it. The composer names the number of people before you
-send.
-
-## Chat
-
-Each radar has a private chat beside its activity feed, for the people actually
-working it: comments are the public technical record, chat is the short exchange
-around it. It notifies nobody — no inbox row, no email, no settings toggle, just
-an unread badge on the tab and a toast if the message lands while you are
-elsewhere. It is also not searchable, deliberately: the search layer has no
-concept of per-row authorization and adding one for a single table is how leaks
-happen.
-
-Who can read it: the originator, the assignee, anyone helping, and any admin.
-Membership is evaluated live on every read and write, so handing a radar on
-hands the conversation with it.
-
-This is the **only** access-controlled surface in the app — any signed-in user
-can otherwise read, comment on, reassign or close any radar. The rule lives in
-one pure function (`src/lib/chat/membership.ts`) behind one gate
-(`src/server/chat/access.ts`), and every chat read takes the `ChatAccess` that
-gate returns, so a query cannot forget to authorize itself. There are four call
-sites; a fifth needs a test.
-
-Messages ride the existing per-user realtime channels rather than a channel of
-their own — the SSE route derives the channel from the session, which is what
-makes "you can only receive your own" structural rather than a check someone has
-to remember.
-
-Email goes through an outbox written in the same transaction as the
-notification, so mail can neither be lost nor sent for a change that rolled
-back. Sending happens in `after()` so it never delays a save, and because
-that sweep claims the whole pending backlog rather than only the rows it just
-created, a failed message is retried the next time anyone touches a radar.
-`/api/cron/daily` is the backstop for stretches when nobody uses the app —
-one job, because Vercel Hobby allows cron only once per day. Real-time uses
-Upstash pub/sub behind an SSE relay, falling back to 20-second polling after
-repeated stream failures.
-
-When mail is not arriving, ask the deployment rather than guessing — the same
-endpoint drains the queue and reports it:
-
-```bash
-curl -H "Authorization: Bearer $CRON_SECRET" "https://<host>/api/cron/email?verify=1"
-```
-
-`queue.byStatus` empty with `queue.notifications: 0` means fan-out is finding
-nobody to tell, which is a different problem from mail that will not send.
-Note that fan-out drops the actor, so a deployment with one account can never
-notify anyone — the test button on `/settings/notifications` is the only path
-that mails you directly.
-
-## Scripts
-
-| Command | Does |
-|---|---|
-| `npm run dev` | Dev server on 127.0.0.1:3000 |
-| `npm run build` | `prisma generate && next build` |
-| `npm run build:check` | Webpack build (works where Turbopack can't bind a port) |
-| `npm run typecheck` | `tsc --noEmit` |
-| `npm test` | Unit tests only — no database needed |
-| `npm run test:integration` | Audit-trail and concurrency tests against the dev database |
-| `npm run test:all` | Both |
-| `npm run db:migrate` | Apply pending migrations |
-| `npm run db:status` | Applied / pending migrations |
-| `npm run db:reset` | Drop the schema, re-apply everything, re-seed |
-| `npm run db:seed` | Idempotent taxonomy seed |
-| `npm run db:sql "…"` | Ad-hoc SQL |
-
-## How it's put together
-
-**`state` + `substate` are the only status columns.** Radar has no resolution
-field — what looks like one is the substate vocabulary of the `CLOSED` state, so
-`Closed / Duplicate` is a single cell in a (state × substate) matrix. That table
-lives in `src/lib/radar/state-machine.ts` and drives the state picker, the close
-dialog, the board's legal drop targets, and server-side validation from one
-definition.
-
-**One audited write path.** Every edit — inline field, form save, board drag,
-bulk edit — goes through `applyUpdate` in `src/server/radars/mutations.ts`,
-inside a transaction: drop no-ops, validate the transition, apply derived
-effects, check the optimistic-concurrency `version`, then write the row and one
-`ActivityEvent` with an N-row `FieldChange` diff. A Prisma extension in
-`src/lib/db.ts` throws on any `radar.update` that didn't declare an actor, and
-blocks hard deletes outright — so the history can't quietly grow holes. The
-integration suite proves it: apply 21 patches, fold every `FieldChange` back
-over the creation snapshot, assert it reproduces the current row.
-
-**One field registry.** `src/lib/search/fields.ts` declares each field once —
-label, kind, operators, options, Prisma `where`, `orderBy`, table column. That
-single entry drives the filter bar, URL parsing and validation, the query, the
-sort, and the result columns. Filters are AND-of-ORs and live entirely in the
-URL, so every list view is shareable and a saved query is just its canonical
-query string.
-
-**Relations are stored once.** Only canonical directions exist as rows
-(`DUPLICATE_OF`, `BLOCKS`, `PARENT_OF`, …); the inverse reading is produced by
-`invertRelation()`. Mirrored rows would double writes and could disagree.
-
-## Deploying
-
-`vercel.json` runs `prisma generate && prisma migrate deploy && next build`.
-Set `DATABASE_URL` (pooled), `DIRECT_URL` (unpooled), `BETTER_AUTH_SECRET`, and
-`BETTER_AUTH_URL` in the Vercel project.
-
-## Working inside a restricted network
-
-`STATUS.md` documents the constraints this was built under — no port binding, an
-allowlist-only proxy on 443 — and the workarounds that are now load-bearing:
-`scripts/migrate.mjs` applies migrations over Neon's WebSocket driver while
-staying compatible with `prisma migrate deploy`, and the driver is handed an
-HTTPS proxy agent when one is configured.
+- Replace the redirect at `/` with a dashboard built from the existing queues,
+  board and burnup chart.
+- Add roles or per-project permissions and use `requireAdmin()` where needed.
+- Add `global-error.tsx` and a browser test suite.
+- Enable the integration job in CI against a scratch database branch.
+- Search ranking if `ILIKE` stops being enough.
